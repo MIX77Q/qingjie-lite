@@ -1,0 +1,25 @@
+# 编译产物
+*.obj
+*.o
+*.exe
+!QingJie.exe
+*.pdb
+*.ilk
+
+# 本地配置与自检产物
+*.ini
+*_selftest.txt
+*_selftest.png
+
+# 构建缓存
+_zigcache/
+__pycache__/
+.zig-cache/
+zig-out/
+
+# 工作区内部数据，不公开
+.workbuddy/
+
+# 本地凭据，绝不提交
+token.txt
+.ghtoken
