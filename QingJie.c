@@ -6,6 +6,7 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 #include <commdlg.h>
 #include <wchar.h>
 #include <stdlib.h>
@@ -235,6 +236,12 @@ static int   g_hotkeyIdx = 0;
 static int   g_autostart = 0;
 static int   g_startCap  = 0;
 static int   g_hotkeyRegistered = 0;
+static int   g_effHotkey = 0;         // 实际生效的热键下标
+static BOOL  g_hotkeyShifted = FALSE; // 是否因微信而让位
+static BOOL  g_wechatWas = FALSE;
+static UINT_PTR g_watchTimer = 0;
+#define HK_ALT_A      2               // HOTKEYS[2] == Alt+A
+#define HK_CTRL_ALT_A 4               // HOTKEYS[4] == Ctrl+Alt+A
 static HWND  g_setWnd;
 static HWND  g_cbHotkey, g_chkAuto, g_chkStart;
 static HFONT g_uiFont;
@@ -1555,6 +1562,27 @@ static void save_config(void) {
     store_int(L"startcapture", g_startCap);
 }
 
+
+// 微信是否在运行（微信 3.x 为 WeChat.exe，4.x 为 Weixin.exe）
+static BOOL is_wechat_running(void) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return FALSE;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    BOOL found = FALSE;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"WeChat.exe") == 0 ||
+                _wcsicmp(pe.szExeFile, L"Weixin.exe") == 0) {
+                found = TRUE;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
 static void apply_hotkey(void) {
     if (g_hotkeyRegistered) {
         UnregisterHotKey(g_hwnd, ID_HOTKEY);
@@ -1562,7 +1590,32 @@ static void apply_hotkey(void) {
     }
     int i = g_hotkeyIdx;
     if (i < 0 || i >= HOTKEY_COUNT) i = 0;
+
+    // 微信优先：选了 Alt+A 而微信在运行，就主动让位给 Ctrl+Alt+A
+    g_wechatWas = is_wechat_running();
+    g_hotkeyShifted = FALSE;
+    if (i == HK_ALT_A && g_wechatWas) {
+        i = HK_CTRL_ALT_A;
+        g_hotkeyShifted = TRUE;
+    }
+
+    g_effHotkey = i;
     g_hotkeyRegistered = RegisterHotKey(g_hwnd, ID_HOTKEY, HOTKEYS[i].mods, HOTKEYS[i].vk) != 0;
+
+    // 让位用的 Ctrl+Alt+A 若也被占用，再退一级到 Ctrl+Alt+S
+    if (!g_hotkeyRegistered && g_hotkeyShifted) {
+        i = 3;                                  // HOTKEYS[3] == Ctrl+Alt+S
+        g_effHotkey = i;
+        g_hotkeyRegistered = RegisterHotKey(g_hwnd, ID_HOTKEY, HOTKEYS[i].mods, HOTKEYS[i].vk) != 0;
+    }
+
+    // 只有选 Alt+A 时才需要盯着微信进程
+    if (g_hotkeyIdx == HK_ALT_A) {
+        if (!g_watchTimer) g_watchTimer = SetTimer(g_hwnd, 2, 3000, 0);
+    } else if (g_watchTimer) {
+        KillTimer(g_hwnd, 2);
+        g_watchTimer = 0;
+    }
 }
 
 static void set_autostart(int on) {
@@ -1650,8 +1703,11 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             set_autostart(g_autostart);
             if (!g_hotkeyRegistered)
                 MessageBoxW(h, L"这个热键已被其他程序占用，换一个试试。", L"提示", MB_ICONWARNING);
-            WCHAR tip[96];
-            wsprintfW(tip, L"按 %s 随时截图", HOTKEYS[g_hotkeyIdx].name);
+            WCHAR tip[128];
+            if (g_hotkeyShifted)
+                wsprintfW(tip, L"微信在运行，已自动改用 %s", HOTKEYS[g_effHotkey].name);
+            else
+                wsprintfW(tip, L"按 %s 随时截图", HOTKEYS[g_effHotkey].name);
             tray_notify(L"设置已保存", tip, NIIF_INFO);
             DestroyWindow(h);
         } else if (LOWORD(w) == IDC_CANCEL) {
@@ -1701,7 +1757,8 @@ static void open_settings(void) {
 static void tray_menu(void) {
     HMENU m = CreatePopupMenu();
     WCHAR snapItem[64];
-    int hi = g_hotkeyIdx;
+    int hi = g_effHotkey;
+    if (hi < 0 || hi >= HOTKEY_COUNT) hi = g_hotkeyIdx;
     if (hi < 0 || hi >= HOTKEY_COUNT) hi = 0;
     wsprintfW(snapItem, L"开始截图  (%s)", HOTKEYS[hi].name);
     AppendMenuW(m, MF_STRING, 1, snapItem);
@@ -1729,7 +1786,8 @@ static void add_tray(void) {
     nid.hIcon = g_icon;
     {
         WCHAR tip[128];
-        int hi = g_hotkeyIdx;
+        int hi = g_effHotkey;
+        if (hi < 0 || hi >= HOTKEY_COUNT) hi = g_hotkeyIdx;
         if (hi < 0 || hi >= HOTKEY_COUNT) hi = 0;
         wsprintfW(tip, L"%s  ·  %s 截图", APP_NAME, HOTKEYS[hi].name);
         wcsncpy(nid.szTip, tip, 127);
@@ -1798,6 +1856,24 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
 
     case WM_TIMER:
+        if (w == 2) {
+            BOOL now = is_wechat_running();
+            if (now != g_wechatWas) {
+                g_wechatWas = now;
+                apply_hotkey();
+                if (g_hotkeyShifted) {
+                    WCHAR m[160];
+                    wsprintfW(m, L"检测到微信在运行，已让出 Alt+A，改用 %s",
+                              HOTKEYS[g_effHotkey].name);
+                    tray_notify(L"热键已自动让位", m, NIIF_INFO);
+                } else if (g_hotkeyIdx == HK_ALT_A && !now) {
+                    WCHAR m[128];
+                    wsprintfW(m, L"微信已退出，热键已切回 %s", HOTKEYS[g_effHotkey].name);
+                    tray_notify(L"热键已恢复", m, NIIF_INFO);
+                }
+            }
+            return 0;
+        }
         if (w == 1) {
             g_hintAlpha -= 4;
             if (g_hintAlpha <= 0) {
@@ -1992,6 +2068,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         break;
 
     case WM_DESTROY:
+        if (g_watchTimer) KillTimer(h, 2);
         if (g_hotkeyRegistered) UnregisterHotKey(h, ID_HOTKEY);
         PostQuitMessage(0);
         return 0;
@@ -2144,10 +2221,14 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show) {
     if (g_startCap) {
         begin_capture();
     } else {
-        WCHAR msg[160], warn[160];
-        int hi = g_hotkeyIdx;
+        WCHAR msg[192], warn[192];
+        int hi = g_effHotkey;
+        if (hi < 0 || hi >= HOTKEY_COUNT) hi = g_hotkeyIdx;
         if (hi < 0 || hi >= HOTKEY_COUNT) hi = 0;
-        wsprintfW(msg, L"按 %s 截图 · 右键托盘图标可打开设置", HOTKEYS[hi].name);
+        if (g_hotkeyShifted)
+            wsprintfW(msg, L"微信在运行，已让出 Alt+A，改用 %s 截图", HOTKEYS[hi].name);
+        else
+            wsprintfW(msg, L"按 %s 截图 · 右键托盘图标可打开设置", HOTKEYS[hi].name);
         tray_notify(APP_NAME L" 已就绪", msg,
                     g_hotkeyRegistered ? NIIF_INFO : NIIF_WARNING);
         if (!g_hotkeyRegistered) {

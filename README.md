@@ -59,6 +59,8 @@ QingJie.exe      92 KB    单文件，无依赖
 
 ```
 呼出截图     全局热键（默认 F1，可在设置里改成 F2 / Alt+A / Ctrl+Alt+S / Ctrl+Alt+A / PrintScreen）
+             ※ 选 Alt+A 时若微信正在运行，会自动让位到 Ctrl+Alt+A（再被占则退到 Ctrl+Alt+S），
+               微信退出后 3 秒内自动切回，托盘会提示当前实际生效的键
 ──────────── 截图过程中 ────────────
 1–6          选择标注工具
 方向键        微调选区 1px        Shift+方向键  10px
